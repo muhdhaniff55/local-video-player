@@ -263,32 +263,15 @@
     <!-- Upscaler toggle (page-level, outside the player) -->
     <div id="enhance-card">
         <div class="enhance-info">
-            <span class="enhance-title">4K Upscaler</span>
-            <span class="enhance-sub" id="enhanceStatus">Upscales and cleans up blurry, heavily compressed video</span>
+            <span class="enhance-title">Anime4K Upscaler</span>
+            <span class="enhance-sub" id="enhanceStatus">Upscales to 4K and cleans up blurry, compressed video</span>
         </div>
         <div class="enhance-controls">
             <select id="engineSelect" title="Upscaler engine">
-                <option value="webgl">Engine: WebGL Lite (light)</option>
-                <option value="webgpu">Engine: WebGPU Anime4K (heavy)</option>
+                <option value="webgl">Engine: WebGL (light)</option>
+                <option value="webgpu">Engine: WebGPU (heavy)</option>
             </select>
-            <select id="sizeSelect" title="Output resolution">
-                <option value="2160" selected>Output: 4K (2160p)</option>
-                <option value="1440">Output: 1440p</option>
-                <option value="1080">Output: 1080p</option>
-                <option value="auto">Output: Fit screen</option>
-            </select>
-            <select id="cleanupSelect" title="WebGL cleanup of blocky / compressed video">
-                <option value="0">Cleanup: Off</option>
-                <option value="0.05" selected>Cleanup: Light</option>
-                <option value="0.09">Cleanup: Strong</option>
-                <option value="0.14">Cleanup: Extra strong</option>
-            </select>
-            <select id="strengthSelect" title="WebGL sharpening strength">
-                <option value="0.5">Sharpen: Soft</option>
-                <option value="0.8" selected>Sharpen: Normal</option>
-                <option value="1.0">Sharpen: Strong</option>
-            </select>
-            <select id="modeSelect" title="Anime4K preset" style="display:none">
+            <select id="modeSelect" title="Anime4K preset">
                 <option value="ModeA">Mode A (balanced)</option>
                 <option value="ModeB">Mode B (soft sources)</option>
                 <option value="ModeC">Mode C (denoise)</option>
@@ -400,9 +383,6 @@
     <script type="module">
         const toggle = document.getElementById('enhanceToggle');
         const engineSelect = document.getElementById('engineSelect');
-        const sizeSelect = document.getElementById('sizeSelect');
-        const cleanupSelect = document.getElementById('cleanupSelect');
-        const strengthSelect = document.getElementById('strengthSelect');
         const modeSelect = document.getElementById('modeSelect');
         const statusEl = document.getElementById('enhanceStatus');
         const modeDesc = document.getElementById('modeDesc');
@@ -413,7 +393,17 @@
             'https://esm.sh/anime4k-webgpu@1.0.0',
             'https://unpkg.com/anime4k-webgpu@1.0.0?module'
         ];
-        const IDLE_TEXT = 'Upscales and cleans up blurry, heavily compressed video';
+        const IDLE_TEXT = 'Upscales to 4K and cleans up blurry, compressed video';
+
+        // WebGL presets: cleanup = compression-artifact smoothing, sharpen = edge crisping
+        const PRESETS = {
+            ModeA:  { cleanup: 0.05, sharpen: 0.8 },
+            ModeB:  { cleanup: 0.03, sharpen: 0.9 },
+            ModeC:  { cleanup: 0.10, sharpen: 0.5 },
+            ModeAA: { cleanup: 0.07, sharpen: 1.0 },
+            ModeBB: { cleanup: 0.05, sharpen: 1.0 },
+            ModeCA: { cleanup: 0.12, sharpen: 0.8 }
+        };
 
         let lib = null;
         let canvas = null;
@@ -431,7 +421,7 @@
             ModeBB: '<b>Mode B+B – High quality.</b> Mode B with an extra restore pass. Best for very soft video, but heavier on the GPU.',
             ModeCA: '<b>Mode C+A – High quality.</b> Denoise first, then sharpen and upscale. Best for heavily compressed video, but heaviest on the GPU.'
         };
-        const WEBGL_INFO = '<b>WebGL Lite – Light.</b> Two steps: (1) <b>Cleanup</b> smooths blocky, noisy compression artifacts while keeping real edges, (2) the picture is upscaled to the chosen output size and its edges are sharpened so lines look crisp. Much lighter than WebGPU and works on any device with WebGL, including older iPhones. It is a simplified approach, not the full Anime4K neural network. For badly compressed video use Cleanup: Strong; if details start to look waxy, step it back down. 4K output is demanding on phones, so drop to 1440p or 1080p if playback stutters.';
+        const WEBGL_NOTE = ' <i>(WebGL engine: a lighter filter in the spirit of Anime4K, not the full neural network.)</i>';
 
         // WebGPU availability
         const hasWebGPU = 'gpu' in navigator;
@@ -444,29 +434,16 @@
 
         function updateUI() {
             const gpu = engineSelect.value === 'webgpu';
-            modeSelect.style.display = gpu ? '' : 'none';
-            cleanupSelect.style.display = gpu ? 'none' : '';
-            strengthSelect.style.display = gpu ? 'none' : '';
-            modeDesc.innerHTML = gpu ? (MODE_INFO[modeSelect.value] || '') : WEBGL_INFO;
+            modeDesc.innerHTML = (MODE_INFO[modeSelect.value] || '') + (gpu ? '' : WEBGL_NOTE);
         }
         updateUI();
 
         // ---------- shared helpers ----------
         function getOutputSize(video) {
             const nativeW = video.videoWidth, nativeH = video.videoHeight;
-            let w, h;
-            if (sizeSelect.value === 'auto') {
-                // Match what the screen can show (between 1x and 2x of the source)
-                const dpr = Math.min(window.devicePixelRatio || 1, 2);
-                const displayW = Math.round(player.el().clientWidth * dpr);
-                const scale = Math.max(1, Math.min(2, displayW / nativeW));
-                w = Math.round(nativeW * scale); h = Math.round(nativeH * scale);
-            } else {
-                // Target height (4K = 2160p), keeping the video's aspect ratio. Never below the source size.
-                const targetH = Math.max(parseInt(sizeSelect.value, 10), nativeH);
-                h = targetH;
-                w = Math.round(targetH * nativeW / nativeH);
-            }
+            // Always render to 4K (2160p tall), keeping the video's aspect ratio. Never below the source size.
+            const h = Math.max(nativeH, 2160);
+            const w = Math.round(h * nativeW / nativeH);
             return { nativeW, nativeH, w, h };
         }
 
@@ -602,7 +579,8 @@
             const texVideo = gl.createTexture();
             setupTex(texVideo);
 
-            const sigR = parseFloat(cleanupSelect.value);
+            const preset = PRESETS[modeSelect.value] || PRESETS.ModeA;
+            const sigR = preset.cleanup;
             const useClean = sigR > 0;
 
             let texClean = null, fbo = null;
@@ -635,7 +613,7 @@
             gl.useProgram(progSharp);
             // Sharpening neighbourhood is ~0.75 source pixels, so it scales with the upscale factor
             gl.uniform2f(uSharp.off, 0.75 / nw, 0.75 / nh);
-            gl.uniform1f(uSharp.strength, parseFloat(strengthSelect.value));
+            gl.uniform1f(uSharp.strength, preset.sharpen);
             // If we read the video directly it needs the video's Y flip; if we read the cleanup buffer it doesn't
             gl.uniform1f(uSharp.flip, useClean ? 0.0 : 1.0);
 
@@ -752,9 +730,6 @@
         const restartIfOn = () => { if (toggle.checked) start(); };
         engineSelect.addEventListener('change', () => { updateUI(); restartIfOn(); });
         modeSelect.addEventListener('change', () => { updateUI(); restartIfOn(); });
-        sizeSelect.addEventListener('change', restartIfOn);
-        cleanupSelect.addEventListener('change', restartIfOn);
-        strengthSelect.addEventListener('change', restartIfOn);
 
         // New file loaded -> rebuild at the new resolution if the toggle is on
         player.on('loadedmetadata', restartIfOn);
