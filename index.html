@@ -268,7 +268,7 @@
         </div>
         <div class="enhance-controls">
             <select id="engineSelect" title="Upscaler engine">
-                <option value="webgl">Engine: WebGL (light)</option>
+                <option value="webgl">Engine: WebGL (Anime4K.js)</option>
                 <option value="webgpu">Engine: WebGPU (heavy)</option>
             </select>
             <select id="modeSelect" title="Anime4K preset">
@@ -393,9 +393,14 @@
             'https://esm.sh/anime4k-webgpu@1.0.0',
             'https://unpkg.com/anime4k-webgpu@1.0.0?module'
         ];
+        // WebGL engine: monyone/Anime4K.js (real Anime4K 4.0.1 shaders ported to WebGL)
+        const A4KJS_URLS = [
+            'https://cdn.jsdelivr.net/npm/anime4k.js/+esm',
+            'https://esm.sh/anime4k.js'
+        ];
         const IDLE_TEXT = 'Upscales to 4K and cleans up blurry, compressed video';
 
-        // WebGL presets: cleanup = compression-artifact smoothing, sharpen = edge crisping
+        // Only used if anime4k.js fails to load: cleanup = artifact smoothing, sharpen = edge crisping
         const PRESETS = {
             ModeA:  { cleanup: 0.05, sharpen: 0.8 },
             ModeB:  { cleanup: 0.03, sharpen: 0.9 },
@@ -405,14 +410,21 @@
             ModeCA: { cleanup: 0.12, sharpen: 0.8 }
         };
 
-        let lib = null;
+        let lib = null;          // anime4k-webgpu
+        let a4k = null;          // anime4k.js API object (has VideoUpscaler + ANIME4KJS_* profiles)
+        let a4kLoading = null;   // shared load promise
+        let a4kError = null;
         let canvas = null;
-        let session = 0;     // bumps on every (re)start so stale async work is ignored
-        let stopLoop = null; // stops the WebGL draw loop
+        let session = 0;         // bumps on every (re)start so stale async work is ignored
+        let stopLoop = null;     // stops whatever engine is running
 
         const getVideoEl = () => player.el().querySelector('video');
         const setStatus = (msg) => { statusEl.textContent = msg; };
 
+        const GPU_MODES = [
+            ['ModeA', 'Mode A (balanced)'], ['ModeB', 'Mode B (soft sources)'], ['ModeC', 'Mode C (denoise)'],
+            ['ModeAA', 'Mode A+A (high)'], ['ModeBB', 'Mode B+B (high)'], ['ModeCA', 'Mode C+A (high)']
+        ];
         const MODE_INFO = {
             ModeA: '<b>Mode A – Balanced.</b> Best all-rounder for clean 1080p anime. Fixes slight blur, then upscales.',
             ModeB: '<b>Mode B – Soft sources.</b> For blurry or low-res video (e.g. 720p or scaled-up). Restores softness more strongly, then upscales.',
@@ -421,7 +433,6 @@
             ModeBB: '<b>Mode B+B – High quality.</b> Mode B with an extra restore pass. Best for very soft video, but heavier on the GPU.',
             ModeCA: '<b>Mode C+A – High quality.</b> Denoise first, then sharpen and upscale. Best for heavily compressed video, but heaviest on the GPU.'
         };
-        const WEBGL_NOTE = ' <i>(WebGL engine: a lighter filter in the spirit of Anime4K, not the full neural network.)</i>';
 
         // WebGPU availability
         const hasWebGPU = 'gpu' in navigator;
@@ -432,11 +443,77 @@
             engineSelect.value = 'webgl';
         }
 
+        // ---------- anime4k.js (WebGL) loading ----------
+        function loadA4K() {
+            if (a4kLoading) return a4kLoading;
+            a4kLoading = (async () => {
+                const errors = [];
+                for (const url of A4KJS_URLS) {
+                    try {
+                        const m = await import(url);
+                        const candidates = [m, m.default, m.default && m.default.default, window.Anime4KJS];
+                        const api = candidates.find(c => c && typeof c.VideoUpscaler === 'function');
+                        if (api) {
+                            // Profiles are whatever the library exports as ANIME4KJS_*
+                            const keys = new Set([...Object.keys(m), ...Object.keys(api)]);
+                            const names = [...keys].filter(k => k.startsWith('ANIME4KJS_'));
+                            const merged = {};
+                            for (const k of names) merged[k] = (k in api) ? api[k] : m[k];
+                            api.__profiles = merged;
+                            a4k = api;
+                            return api;
+                        }
+                        errors.push(`${url}: no VideoUpscaler export; found [${Object.keys(m).slice(0, 10).join(', ')}]`);
+                    } catch (e) {
+                        errors.push(`${url}: ${e && e.message}`);
+                    }
+                }
+                a4kError = errors.join(' | ');
+                throw new Error('Could not load anime4k.js (' + a4kError + ')');
+            })();
+            // allow retry after a failure
+            a4kLoading.catch(() => { a4kLoading = null; });
+            return a4kLoading;
+        }
+
+        const prettyProfile = (k) => k.replace(/^ANIME4KJS_/, '').split('_').join(' ');
+
+        let lastWebGLMode = null, lastGPUMode = 'ModeA';
+        function populateModes() {
+            const gpu = engineSelect.value === 'webgpu';
+            const prev = modeSelect.value;
+            if (prev) { if (modeSelect.dataset.engine === 'webgpu') lastGPUMode = prev; else if (modeSelect.dataset.engine === 'webgl') lastWebGLMode = prev; }
+            let options, want;
+            if (gpu) {
+                options = GPU_MODES; want = lastGPUMode;
+            } else if (a4k && Object.keys(a4k.__profiles).length) {
+                options = Object.keys(a4k.__profiles).map(k => [k, prettyProfile(k)]);
+                want = lastWebGLMode;
+            } else {
+                options = GPU_MODES; want = lastWebGLMode;
+            }
+            modeSelect.innerHTML = options.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
+            if (want && options.some(o => o[0] === want)) modeSelect.value = want;
+            modeSelect.dataset.engine = gpu ? 'webgpu' : 'webgl';
+            updateUI();
+        }
+
         function updateUI() {
             const gpu = engineSelect.value === 'webgpu';
-            modeDesc.innerHTML = (MODE_INFO[modeSelect.value] || '') + (gpu ? '' : WEBGL_NOTE);
+            if (gpu) {
+                modeDesc.innerHTML = MODE_INFO[modeSelect.value] || '';
+            } else if (a4k && a4k.__profiles && modeSelect.value in a4k.__profiles) {
+                modeDesc.innerHTML = '<b>Anime4K 4.0.1 (WebGL).</b> The real Anime4K shaders, ported to WebGL by the anime4k.js project. Profile names come straight from the library: the letter (S / M / L / UL) is the network size, where bigger looks better but costs more GPU, and 2X is the upscale factor. Start with an M profile; if your device handles it, try a bigger one.';
+            } else if (a4kError) {
+                modeDesc.innerHTML = (MODE_INFO[modeSelect.value] || '') + ' <i>(anime4k.js could not be loaded, so the built-in lighter filter is used instead.)</i>';
+            } else {
+                modeDesc.innerHTML = 'Loading Anime4K.js profiles…';
+            }
         }
-        updateUI();
+
+        populateModes();
+        loadA4K().then(() => { if (engineSelect.value === 'webgl') populateModes(); })
+                 .catch(() => { if (engineSelect.value === 'webgl') { populateModes(); setStatus('anime4k.js could not be loaded; the built-in filter will be used'); } });
 
         // ---------- shared helpers ----------
         function getOutputSize(video) {
@@ -463,8 +540,36 @@
             player.removeClass('anime4k-on');
         }
 
-        // ---------- WebGL Lite engine ----------
-        function startWebGL(video, size) {
+        // ---------- WebGL engine: monyone/Anime4K.js ----------
+        async function startA4K(video, size, mySession) {
+            const api = await loadA4K();
+            if (mySession !== session) return;
+            const profile = api.__profiles[modeSelect.value] ?? Object.values(api.__profiles)[0];
+            if (profile === undefined) throw new Error('anime4k.js exposes no ANIME4KJS_* profiles');
+
+            attachCanvas(size.w, size.h);
+            // Some versions take (targetFps, profile), newer ones just (profile)
+            const upscaler = (api.VideoUpscaler.length >= 2)
+                ? new api.VideoUpscaler(30, profile)
+                : new api.VideoUpscaler(profile);
+            upscaler.attachVideo(video, canvas);
+            upscaler.start();
+
+            stopLoop = () => {
+                for (const fn of ['stop', 'detachVideo', 'dispose', 'destroy']) {
+                    if (typeof upscaler[fn] === 'function') { try { upscaler[fn](); } catch (e) {} }
+                }
+            };
+            // The library may resize the canvas itself, so report the real size shortly after start
+            setTimeout(() => {
+                if (mySession !== session || !canvas) return;
+                setStatus(`Anime4K.js active · ${prettyProfile(modeSelect.value)} · ${size.nativeW}×${size.nativeH} → ${canvas.width}×${canvas.height}`);
+            }, 600);
+            setStatus('Anime4K.js starting…');
+        }
+
+        // ---------- Built-in fallback filter (used only if anime4k.js can't load) ----------
+        function startFallback(video, size) {
             attachCanvas(size.w, size.h);
             const gl = canvas.getContext('webgl', { alpha: false, antialias: false, powerPreference: 'high-performance' });
             if (!gl) throw new Error('WebGL is not available on this device');
@@ -653,7 +758,7 @@
             draw();
 
             const reduced = (outW < size.w || outH < size.h) ? ' (device limit)' : '';
-            setStatus(`WebGL Lite active · ${nw}×${nh} → ${outW}×${outH}${reduced}`);
+            setStatus(`Built-in filter active · ${nw}×${nh} → ${outW}×${outH}${reduced}`);
         }
 
         // ---------- WebGPU Anime4K engine ----------
@@ -712,8 +817,22 @@
 
             try {
                 const size = getOutputSize(video);
-                if (engineSelect.value === 'webgpu') await startWebGPU(video, size, mySession);
-                else startWebGL(video, size);
+                if (engineSelect.value === 'webgpu') {
+                    await startWebGPU(video, size, mySession);
+                } else {
+                    try {
+                        await startA4K(video, size, mySession);
+                    } catch (e) {
+                        if (mySession !== session) return;
+                        console.error('anime4k.js failed, using built-in filter:', e);
+                        const why = (e && e.message) || e;
+                        cleanup();
+                        const s2 = session;
+                        populateModes();
+                        startFallback(video, size);
+                        setStatus('anime4k.js failed (' + why + ') · using built-in filter');
+                    }
+                }
             } catch (err) {
                 console.error('Upscaler failed:', err);
                 toggle.checked = false;
@@ -728,7 +847,7 @@
         });
 
         const restartIfOn = () => { if (toggle.checked) start(); };
-        engineSelect.addEventListener('change', () => { updateUI(); restartIfOn(); });
+        engineSelect.addEventListener('change', () => { populateModes(); restartIfOn(); });
         modeSelect.addEventListener('change', () => { updateUI(); restartIfOn(); });
 
         // New file loaded -> rebuild at the new resolution if the toggle is on
