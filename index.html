@@ -412,6 +412,7 @@
 
         let lib = null;          // anime4k-webgpu
         let a4k = null;          // anime4k.js API object (has VideoUpscaler + ANIME4KJS_* profiles)
+        let a4kProfiles = {};    // ANIME4KJS_* name -> profile value (module objects can't be modified)
         let a4kLoading = null;   // shared load promise
         let a4kError = null;
         let canvas = null;
@@ -459,7 +460,7 @@
                             const names = [...keys].filter(k => k.startsWith('ANIME4KJS_'));
                             const merged = {};
                             for (const k of names) merged[k] = (k in api) ? api[k] : m[k];
-                            api.__profiles = merged;
+                            a4kProfiles = merged;
                             a4k = api;
                             return api;
                         }
@@ -486,8 +487,8 @@
             let options, want;
             if (gpu) {
                 options = GPU_MODES; want = lastGPUMode;
-            } else if (a4k && Object.keys(a4k.__profiles).length) {
-                options = Object.keys(a4k.__profiles).map(k => [k, prettyProfile(k)]);
+            } else if (a4k && Object.keys(a4kProfiles).length) {
+                options = Object.keys(a4kProfiles).map(k => [k, prettyProfile(k)]);
                 want = lastWebGLMode;
             } else {
                 options = GPU_MODES; want = lastWebGLMode;
@@ -502,7 +503,7 @@
             const gpu = engineSelect.value === 'webgpu';
             if (gpu) {
                 modeDesc.innerHTML = MODE_INFO[modeSelect.value] || '';
-            } else if (a4k && a4k.__profiles && modeSelect.value in a4k.__profiles) {
+            } else if (a4k && modeSelect.value in a4kProfiles) {
                 modeDesc.innerHTML = '<b>Anime4K 4.0.1 (WebGL).</b> The real Anime4K shaders, ported to WebGL by the anime4k.js project. Profile names come straight from the library: the letter (S / M / L / UL) is the network size, where bigger looks better but costs more GPU, and 2X is the upscale factor. Start with an M profile; if your device handles it, try a bigger one.';
             } else if (a4kError) {
                 modeDesc.innerHTML = (MODE_INFO[modeSelect.value] || '') + ' <i>(anime4k.js could not be loaded, so the built-in lighter filter is used instead.)</i>';
@@ -544,7 +545,7 @@
         async function startA4K(video, size, mySession) {
             const api = await loadA4K();
             if (mySession !== session) return;
-            const profile = api.__profiles[modeSelect.value] ?? Object.values(api.__profiles)[0];
+            const profile = a4kProfiles[modeSelect.value] ?? Object.values(a4kProfiles)[0];
             if (profile === undefined) throw new Error('anime4k.js exposes no ANIME4KJS_* profiles');
 
             attachCanvas(size.w, size.h);
