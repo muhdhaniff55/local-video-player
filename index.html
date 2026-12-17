@@ -548,13 +548,24 @@
             const profile = a4kProfiles[modeSelect.value] ?? Object.values(a4kProfiles)[0];
             if (profile === undefined) throw new Error('anime4k.js exposes no ANIME4KJS_* profiles');
 
-            attachCanvas(size.w, size.h);
-            // Some versions take (targetFps, profile), newer ones just (profile)
-            const upscaler = (api.VideoUpscaler.length >= 2)
-                ? new api.VideoUpscaler(30, profile)
-                : new api.VideoUpscaler(profile);
-            upscaler.attachVideo(video, canvas);
-            upscaler.start();
+            // Current versions take (profile); very old ones took (targetFps, profile). Try both.
+            const attempts = [[profile], [30, profile]];
+            let upscaler = null, lastErr = null;
+            for (const args of attempts) {
+                attachCanvas(size.w, size.h);          // fresh canvas per attempt (a GL context can't be re-bound)
+                try {
+                    const u = new api.VideoUpscaler(...args);
+                    u.attachVideo(video, canvas);
+                    u.start();
+                    upscaler = u;
+                    break;
+                } catch (e) {
+                    lastErr = e;
+                    if (canvas) { canvas.remove(); canvas = null; }
+                    player.removeClass('anime4k-on');
+                }
+            }
+            if (!upscaler) throw lastErr || new Error('anime4k.js could not start');
 
             stopLoop = () => {
                 for (const fn of ['stop', 'detachVideo', 'dispose', 'destroy']) {
